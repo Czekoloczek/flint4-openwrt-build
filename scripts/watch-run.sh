@@ -26,10 +26,18 @@ lines=$(gh run view "$id" --log 2>/dev/null |
 
 echo "--- check decision ---"
 printf '%s\n' "$lines" | awk -F'\t' '$2 ~ /-> build=/ && $2 !~ /echo / { print $2 }' | head -2
+# gh names every step "UNKNOWN STEP" in these logs, so the updater tests are
+# told apart by their summary line, which ends them: every ok/FAIL before it
+# is theirs, every one after it is an image check.
+end=$(printf '%s\n' "$lines" | awk -F'\t' '$2 ~ /^---- [0-9]+ passed, [0-9]+ failed/ { print NR; exit }')
 echo "--- updater tests ---"
-printf '%s\n' "$lines" | awk -F'\t' '$1 == "Test flint4-update" && $2 ~ /^(FAIL |---- )/ { print $2 }'
+if [ -n "$end" ]; then
+	printf '%s\n' "$lines" | awk -F'\t' -v end="$end" 'NR <= end && $2 ~ /^(FAIL |---- )/ { print $2 }'
+else
+	echo "no summary line: the test step did not run or did not finish"
+fi
 echo "--- image checks ---"
-printf '%s\n' "$lines" | awk -F'\t' '$1 != "Test flint4-update" && $2 ~ /^(ok   |FAIL )/ { print $2 }'
+printf '%s\n' "$lines" | awk -F'\t' -v end="${end:-0}" 'NR > end && $2 ~ /^(ok   |FAIL )/ { print $2 }'
 echo "--- fingerprint ---"
 printf '%s\n' "$lines" |
 	awk -F'\t' '$2 ~ /^(packages|luci|panel-luci|base-files|overlay|kernel|dtb|id) / { print $2 }' | head -8
