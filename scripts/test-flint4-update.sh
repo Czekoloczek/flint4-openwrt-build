@@ -88,6 +88,7 @@ cat > "$T/bin/uci" <<'E'
 case "$2" in
 flint4update.main.enabled) echo "${ENABLED:-0}" ;;
 flint4update.main.idle_kbps) echo "${IDLE:-2000}" ;;
+flint4update.main.idle_pps) echo "${IDLEPPS:-}" ;;
 flint4update.main.health_timeout) echo "${TIMEOUT:-60}" ;;
 esac
 E
@@ -99,9 +100,11 @@ sha256sum "$1" | cut -d' ' -f1 >> "$R/sysupgrade.log"
 E
 cat > "$T/bin/sleep" <<'E'
 #!/bin/bash
-# Time passes instantly; WAN counters grow by RATE kbit/s over the period.
+# Time passes instantly; WAN counters grow by RATE kbit/s and PPS packets/s
+# over the period.
 s=$R/sys/class/net/pppoe-wan/statistics
 [ -f "$s/rx_bytes" ] && echo $(( $(cat "$s/rx_bytes") + ${RATE:-0} * 1000 / 8 * $1 )) > "$s/rx_bytes"
+[ -f "$s/rx_packets" ] && echo $(( $(cat "$s/rx_packets") + ${PPS:-0} * $1 )) > "$s/rx_packets"
 exit 0
 E
 chmod +x "$T"/bin/*
@@ -123,9 +126,9 @@ setup() {
 	R=$T/run/$1; rm -rf "$R"; mkdir -p "$R/rom/etc" "$R/state" "$R/sys/class/net/br-lan/brif" "$R/sys/class/net/pppoe-wan/statistics"
 	GH=$R/gh; mkdir -p "$GH"
 	for p in lan2 lan3 sfp phy0.0-ap0; do mkdir -p "$R/sys/class/net/br-lan/brif/$p"; done
-	echo 1000 > "$R/sys/class/net/pppoe-wan/statistics/rx_bytes"; echo 1000 > "$R/sys/class/net/pppoe-wan/statistics/tx_bytes"
+	for c in rx_bytes tx_bytes rx_packets tx_packets; do echo 1000 > "$R/sys/class/net/pppoe-wan/statistics/$c"; done
 	export R GH FLINT4_ROM=$R/rom FLINT4_STATE=$R/state FLINT4_WORK=$R/work FLINT4_PUB=$T/pub FLINT4_SYS=$R/sys
-	export PATH=$T/bin:$PATH WAN=1 NET=1 WIFI=3 LUCI=1 RATE=0 ENABLED=0 IDLE=2000 TIMEOUT=60 SYSUP_T=0
+	export PATH=$T/bin:$PATH WAN=1 NET=1 WIFI=3 LUCI=1 RATE=0 PPS=0 ENABLED=0 IDLE=2000 IDLEPPS= TIMEOUT=60 SYSUP_T=0
 	A=auto-20261114-1336-main-e2ed57b-c9c158f-41579de
 	B=auto-20261115-0833-main-7b46f95-c9c158f-41579de
 	release "$A" p1; running "$A"
@@ -163,8 +166,23 @@ ok "tampered fingerprint: refused" 'logs "checksum mismatch for fingerprint.txt"
 setup 07; release "$B" p2; latest "$B"; RATE=5000 fu run
 ok "busy WAN: postponed" 'logs "postponed: WAN carries 5000 kbit/s" && ! flashed'
 
-setup 08; release "$B" p2; latest "$B"; RATE=300 fu run
-ok "quiet WAN: updates" 'flashed'
+setup 08; release "$B" p2; latest "$B"; RATE=300 PPS=5 fu run
+ok "quiet WAN: updates, records what it measured" 'flashed && logs "WAN idle: 300 kbit/s, 5 packets/s"'
+
+setup 08b; release "$B" p2; latest "$B"; RATE=900 PPS=150 fu run
+ok "game, call or stream: few bytes, many packets: postponed" 'logs "postponed: WAN carries 900 kbit/s, 150 packets/s" && ! flashed'
+
+setup 08c; release "$B" p2; latest "$B"; RATE=100 PPS=30 IDLEPPS=50 fu run
+ok "idle_pps from the config wins over the default" 'flashed && logs "WAN idle: 100 kbit/s, 30 packets/s"'
+
+setup 08d; RATE=900 PPS=150 fu wan 10
+ok "wan: measures like the nightly test and says busy" 'grep -q "WAN over 10 s: 900 kbit/s, 150 packets/s" $R/out && grep -q "^busy" $R/out && ! flashed'
+PPS=4 fu wan
+ok "  and idle, over the default minute" 'grep -q "WAN over 60 s: 0 kbit/s, 4 packets/s" $R/out && grep -q "^idle" $R/out'
+fu wan abc
+ok "  refuses a bad duration" 'grep -q "seconds must be a positive number" $R/out'
+fu
+ok "usage lists every command" 'grep -q "flint4-update wan" $R/out && grep -q "flint4-update status" $R/out && grep -q "flint4-update check" $R/out'
 
 setup 09; release "$B" p2; latest "$B"; fu run --busy
 running "$B"; : > "$R/sysupgrade.log"; WAN=0 fu health
@@ -209,6 +227,12 @@ ok "check: reports, changes nothing" 'grep -q "a run would now flash $B" $R/out 
 
 setup 19; release "$B" p2; latest "$B"; fu run --busy
 ok "downloads: release files only through the API, as octet-stream" 'flashed && ! grep -q "/releases/download/" $R/fetches && grep -q "/releases/assets/.* \[octet-stream\]" $R/fetches && ! grep "/releases/assets/" $R/fetches | grep -vq "\[octet-stream\]"'
+
+setup 20; release "$B" p2; latest "$B"; PPS=3 fu run
+running "$B"; : > "$R/sysupgrade.log"; fu health; fu status
+ok "history: the whole update is in state/history and in status" 'grep -q "WAN idle: 0 kbit/s, 3 packets/s" $R/state/history && grep -q "flashing $B" $R/state/history && grep -q "update to $B ok" $R/state/history && grep -q "update to $B ok" $R/out'
+for i in $(seq 1 320); do echo "2026-01-01 00:00 old line $i" >> "$R/state/history"; done; fu check
+ok "  history is trimmed, keeping the newest lines" '[ "$(wc -l < $R/state/history)" -le 300 ] && tail -n 1 $R/state/history | grep -q "up to date\|changes\|newest"'
 
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]

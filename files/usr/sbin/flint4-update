@@ -10,12 +10,15 @@
 #   flint4-update cron           'run', if enabled in /etc/config/flint4update
 #   flint4-update health         after an update: check the router, roll back on
 #                                failure (started at boot by /etc/init.d/flint4-update)
-#   flint4-update status         show the state
+#   flint4-update status         show the state and the latest history
+#   flint4-update wan [seconds]  measure the WAN like the idle test (60 s) and say
+#                                whether an update would go ahead now
 #
 # A release is taken only if its sha256sums carries a valid signature by the key
 # in /usr/share/flint4-update/signing.pub, and only if its content fingerprint
 # differs from the running build's. Before flashing, the image of the running
-# build is kept so a failed health check can flash it back.
+# build is kept so a failed health check can flash it back. Everything it logs
+# also goes to /etc/flint4-update/history, which outlives the reboots.
 
 ROM=${FLINT4_ROM:-/rom}
 STATE=${FLINT4_STATE:-/etc/flint4-update}
@@ -25,9 +28,16 @@ SYS=${FLINT4_SYS:-/sys}
 IMG=openwrt-mediatek-filogic-glinet_gl-be14000-squashfs-sysupgrade.bin
 UA=flint4-update
 
+# To syslog, the terminal and $STATE/history. The system log starts empty after
+# every reboot, and an update ends in one; the history is kept across upgrades.
 log() {
 	logger -t flint4-update -- "$*"
 	[ -t 1 ] && echo "$*"
+	if mkdir -p "$STATE" 2>/dev/null; then
+		echo "$(date '+%Y-%m-%d %H:%M') $*" >> "$STATE/history"
+		[ "$(wc -l < "$STATE/history")" -le 300 ] ||
+			{ tail -n 200 "$STATE/history" > "$STATE/history.new" && mv "$STATE/history.new" "$STATE/history"; }
+	fi
 	return 0
 }
 
@@ -132,16 +142,25 @@ changed() {
 	echo "${out# }"
 }
 
-# Average WAN traffic over 30 s in kbit/s.
-wan_kbps() {
-	local dev s a b
+# WAN traffic over $1 seconds, both directions: "<kbit/s> <packets/s>". Packets
+# matter as much as bytes: a game, a call or a low-quality stream moves under
+# 1 Mbit/s, but in a steady flow of packets that an idle home never makes.
+wan_rate() {
+	local dev s b0 p0 b1 p1
 	dev=$(ifstatus wan 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
 	s=$SYS/class/net/$dev/statistics
-	[ -n "$dev" ] && [ -r "$s/rx_bytes" ] || { echo 0; return; }
-	a=$(( $(cat "$s/rx_bytes") + $(cat "$s/tx_bytes") ))
-	sleep 30
-	b=$(( $(cat "$s/rx_bytes") + $(cat "$s/tx_bytes") ))
-	echo $(( (b - a) * 8 / 30 / 1000 ))
+	[ -n "$dev" ] && [ -r "$s/rx_bytes" ] && [ -r "$s/rx_packets" ] || { echo "0 0"; return; }
+	b0=$(( $(cat "$s/rx_bytes") + $(cat "$s/tx_bytes") ))
+	p0=$(( $(cat "$s/rx_packets") + $(cat "$s/tx_packets") ))
+	sleep "$1"
+	b1=$(( $(cat "$s/rx_bytes") + $(cat "$s/tx_bytes") ))
+	p1=$(( $(cat "$s/rx_packets") + $(cat "$s/tx_packets") ))
+	echo "$(( (b1 - b0) * 8 / $1 / 1000 )) $(( (p1 - p0) / $1 ))"
+}
+
+# busy <kbit/s> <packets/s>: true if either is at its limit or over.
+busy() {
+	[ "$1" -ge "$(cfg idle_kbps 2000)" ] || [ "$2" -ge "$(cfg idle_pps 20)" ]
 }
 
 # What the health check compares, one key=value per line.
@@ -199,14 +218,14 @@ decide() {
 
 cmd_check() {
 	decide || return 0
-	echo "a run would now flash $NEW, after a WAN traffic test (limit $(cfg idle_kbps 2000) kbit/s)"
+	echo "a run would now flash $NEW, after a minute of WAN traffic under $(cfg idle_kbps 2000) kbit/s and $(cfg idle_pps 20) packets/s"
 	echo "free in $STATE: $(df -k "$STATE" | awk 'NR == 2 { print int($4 / 1024) }') MiB (needs about 30)"
 	echo "health check baseline now:"
 	probe | sed 's/^/  /'
 }
 
 cmd_run() {
-	local busy=0 test=0 kbps free a
+	local busy=0 test=0 rate kbps pps free a
 	for a in "$@"; do
 		case "$a" in
 		--busy) busy=1 ;;
@@ -219,11 +238,13 @@ cmd_run() {
 	trap 'rmdir "$WORK/lock"' EXIT
 	decide || return 0
 	if [ "$busy" = 0 ]; then
-		kbps=$(wan_kbps)
-		if [ "$kbps" -ge "$(cfg idle_kbps 2000)" ]; then
-			log "postponed: WAN carries $kbps kbit/s"
+		rate=$(wan_rate 60)
+		kbps=${rate% *} pps=${rate#* }
+		if busy "$kbps" "$pps"; then
+			log "postponed: WAN carries $kbps kbit/s, $pps packets/s"
 			return 0
 		fi
+		log "WAN idle: $kbps kbit/s, $pps packets/s"
 	fi
 	free=$(df -k "$STATE" | awk 'NR == 2 { print $4 }')
 	[ "${free:-0}" -ge 40000 ] || die "only ${free} KiB free in $STATE, not updating"
@@ -292,18 +313,36 @@ cmd_status() {
 	echo "nightly:  $([ "$(cfg enabled 0)" = 1 ] && echo enabled || echo disabled)"
 	[ -f "$STATE/pending" ] && echo "pending:  $(sed -n 's/^PENDING_TAG=//p' "$STATE/pending")"
 	[ -s "$STATE/bad" ] && echo "skipped:  $(tr '\n' ' ' < "$STATE/bad")"
-	echo "last log:"
-	logread -e flint4-update 2>/dev/null | tail -n 5 | sed 's/^/  /'
+	echo "history (all of it in $STATE/history):"
+	if [ -s "$STATE/history" ]; then
+		tail -n 12 "$STATE/history" | sed 's/^/  /'
+	else
+		echo "  nothing yet"
+	fi
+}
+
+cmd_wan() {
+	local n=${1:-60} rate kbps pps
+	case "$n" in ''|*[!0-9]*|0) echo "wan: seconds must be a positive number" >&2; return 1 ;; esac
+	rate=$(wan_rate "$n")
+	kbps=${rate% *} pps=${rate#* }
+	echo "WAN over $n s: $kbps kbit/s, $pps packets/s (limits: $(cfg idle_kbps 2000) kbit/s, $(cfg idle_pps 20) packets/s)"
+	if busy "$kbps" "$pps"; then
+		echo "busy: a nightly run now would postpone"
+	else
+		echo "idle: a nightly run now would go ahead"
+	fi
 }
 
 case "$1" in
 check) cmd_check ;;
+wan) shift; cmd_wan "$@" ;;
 run) shift; cmd_run "$@" ;;
 cron) [ "$(cfg enabled 0)" = 1 ] && cmd_run ;;
 health) cmd_health ;;
 status) cmd_status ;;
 *)
-	sed -n '5,13s/^# \{0,1\}//p' "$0"
+	sed -n '5,15s/^# \{0,1\}//p' "$0"
 	exit 1
 	;;
 esac

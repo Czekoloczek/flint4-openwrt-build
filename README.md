@@ -174,7 +174,8 @@ images flashed by hand first.
 ```sh
 flint4-update check                                    # what it would do now; changes nothing
 uci set flint4update.main.enabled=1 && uci commit flint4update
-flint4-update status                                   # state and the last log lines
+flint4-update status                                   # state and the latest history
+flint4-update wan                                      # measure the WAN like the nightly test
 ```
 
 At 4:30 and again at 5:30, router time, it looks at the newest release and installs it, keeping
@@ -188,8 +189,14 @@ settings, when all of these hold:
   `files/`, the kernel's sources and the device tree. Two builds of the same sources get the same
   fingerprint, although their kernels and some binaries differ by the build date, so a mainline
   commit for another board does not reboot the router.
-- **The WAN is idle**: under 2 Mbit/s over 30 seconds (`idle_kbps`), so a stream or a download is
-  not cut. The 5:30 run tries again.
+- **The WAN is idle**: over a minute, under 2 Mbit/s (`idle_kbps`) and under 20 packets a second
+  (`idle_pps`), so a download, a stream, a game or a call is not cut. Bytes alone are not enough:
+  a game, a voice call and a low-quality stream together can stay under 1 Mbit/s, but they send
+  a steady flow of packets that an idle home does not. The 5:30 run tries again.
+
+What it did, including the traffic it measured, goes to `/etc/flint4-update/history`, which
+survives the upgrades; `status` shows the end of it. The system log would not help here: it
+lives in memory and starts empty after the reboot that every update ends in.
 
 Before flashing it fetches the image of the running build as well, from that build's own signed
 release, and keeps it in `/etc/flint4-update`, which survives the upgrade. After the reboot
