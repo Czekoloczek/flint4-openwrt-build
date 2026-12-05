@@ -262,7 +262,8 @@ Edit [`config/be14000.config`](config/be14000.config) and push — the next sche
 builds it, or run the workflow manually to build right away. It is a seed fed to
 `make defconfig`, so it only needs options that differ from the defaults. Files under
 [`files/`](files) are copied into the image as they are; [`patches/`](patches) is described
-above, [`scripts/`](scripts) holds what the workflow calls.
+above, [`scripts/`](scripts) holds what the workflow calls, and `watch-run.sh`, which follows a
+run from your computer and prints its checks and release.
 
 ## Credits
 
