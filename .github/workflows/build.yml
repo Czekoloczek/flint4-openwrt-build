@@ -73,6 +73,7 @@ env:
     libs/rpcd-mod-luci
     protocols/luci-proto-ipv6
     protocols/luci-proto-ppp
+    protocols/luci-proto-wireguard
     themes/luci-theme-bootstrap
     themes/luci-theme-footstrap
     themes/luci-theme-material

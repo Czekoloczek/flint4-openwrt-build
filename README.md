@@ -38,7 +38,8 @@ through. Remove a patch once mainline carries its fix.
 ### In the image
 
 LuCI with `luci-ssl`, the Material theme, the dashboard module and Polish translations.
-AdGuard Home, nlbwmon, `kmod-sfp` for the SFP+ cage, and the full panel stack.
+AdGuard Home, nlbwmon, `kmod-sfp` for the SFP+ cage, WireGuard (the kernel module, `wg` and
+the LuCI protocol) and the full panel stack.
 
 Anything that needs a kernel module **must be added here** — `kmod-*` packages from the
 official snapshot feed do not match this build's kernel and will refuse to install.
